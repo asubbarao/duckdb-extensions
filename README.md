@@ -22,3 +22,18 @@ LOAD hostfs;
 Platforms: `osx_arm64` (built on the Mac) and `linux_amd64` (built by each source repository's extension-ci-tools workflow, then
 signed here), so duckstack's boot check runs on Linux. quackapi also has `osx_amd64` and `linux_arm64`. sitting_duck is built
 for `osx_arm64` and `linux_amd64` from the same source revision and DuckDB v2.0.0.
+
+## Built for DuckDB 2.0, waiting for a signature
+
+These three are not in `v2.0.0/` yet, so `INSTALL` does not find them. The unsigned `linux_amd64` builds are in
+`unsigned/v2.0.0/linux_amd64/`. DuckDB loads an unpacked one by its path when it was started with `-unsigned`. Signing them and
+moving them to `v2.0.0/linux_amd64/` publishes them. There is no `osx_arm64` build yet: it has to be built on a Mac.
+
+| extension | source | license |
+|---|---|---|
+| parser_tools | [asubbarao/duckdb_extension_parser_tools](https://github.com/asubbarao/duckdb_extension_parser_tools/tree/claude/project-thread-7ykxrx) at `155f553`: [hotdata-dev/duckdb_extension_parser_tools](https://github.com/hotdata-dev/duckdb_extension_parser_tools) ported to the DuckDB 2.0 API, with functions found in subqueries and in set operations | MIT, see `LICENSE-parser_tools` |
+| gh | `source/gh` here: [carlopi/duckdb-gh](https://github.com/carlopi/duckdb-gh) at `10d642a` plus `source/gh/duckdb-2.0.patch` (already applied) | MIT, see `LICENSE-gh` |
+| jev | [asubbarao/duckdb-jev](https://github.com/asubbarao/duckdb-jev/tree/claude/project-thread-7ykxrx) at `a9f2df3`: [judoaseeta/duckdb-jev](https://github.com/judoaseeta/duckdb-jev) ported to the DuckDB 2.0 API, with cached answers kept apart per model, endpoint and key | MIT, see `LICENSE-jev` |
+
+To build `gh`, clone DuckDB v2.0.0 into `source/gh/duckdb` and
+[extension-ci-tools](https://github.com/duckdb/extension-ci-tools) into `source/gh/extension-ci-tools`, then run `make` there.

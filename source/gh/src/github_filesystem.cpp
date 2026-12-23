@@ -1,0 +1,867 @@
+#include "github_filesystem.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "yyjson.hpp"
+
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+using namespace duckdb_yyjson; // NOLINT
+
+namespace duckdb {
+
+//===--------------------------------------------------------------------===//
+// ParsedGHUrl
+//===--------------------------------------------------------------------===//
+
+ParsedGHUrl ParsedGHUrl::Parse(const string &url) {
+	if (!StringUtil::StartsWith(url, "gh://")) {
+		throw IOException("Invalid GitHub URL (must start with gh://): %s", url);
+	}
+
+	// Strip "gh://"
+	string rest = url.substr(5);
+
+	// Find owner
+	auto slash1 = rest.find('/');
+	if (slash1 == string::npos) {
+		throw IOException("Invalid GitHub URL (missing repo): %s", url);
+	}
+
+	ParsedGHUrl result;
+	result.owner = rest.substr(0, slash1);
+	rest = rest.substr(slash1 + 1);
+
+	// Find repo (possibly with @ref)
+	auto slash2 = rest.find('/');
+	string repo_ref;
+	if (slash2 == string::npos) {
+		repo_ref = rest;
+		result.path = "";
+	} else {
+		repo_ref = rest.substr(0, slash2);
+		result.path = rest.substr(slash2 + 1);
+	}
+
+	// Parse repo@ref
+	auto at_pos = repo_ref.find('@');
+	if (at_pos == string::npos) {
+		result.repo = repo_ref;
+		result.ref = ""; // will be resolved to default branch
+	} else {
+		result.repo = repo_ref.substr(0, at_pos);
+		result.ref = repo_ref.substr(at_pos + 1);
+	}
+
+	if (result.owner.empty() || result.repo.empty()) {
+		throw IOException("Invalid GitHub URL (empty owner or repo): %s", url);
+	}
+
+	return result;
+}
+
+string ParsedGHUrl::ToUrl() const {
+	string url = "gh://" + owner + "/" + repo;
+	if (!ref.empty()) {
+		url += "@" + ref;
+	}
+	if (!path.empty()) {
+		url += "/" + path;
+	}
+	return url;
+}
+
+//===--------------------------------------------------------------------===//
+// GithubFileHandle
+//===--------------------------------------------------------------------===//
+
+GithubFileHandle::GithubFileHandle(FileSystem &fs, const string &path, FileOpenFlags flags)
+    : FileHandle(fs, path, flags) {
+}
+
+//===--------------------------------------------------------------------===//
+// HTTP Helpers
+//===--------------------------------------------------------------------===//
+
+//! The Contents API address of a file or folder. The root folder has no slash after "contents"
+static string ContentsURL(const string &owner, const string &repo, const string &path, const string &ref) {
+	return "https://api.github.com/repos/" + owner + "/" + repo + "/contents" + (path.empty() ? "" : "/" + path) +
+	       "?ref=" + ref;
+}
+
+static unique_ptr<HTTPResponse> MakeGetRequest(const string &url, const HTTPHeaders &extra_headers,
+                                               optional_ptr<FileOpener> opener,
+                                               std::function<bool(const_data_ptr_t, idx_t)> content_handler) {
+	auto db = FileOpener::TryGetDatabase(opener);
+	if (!db) {
+		throw IOException("GitHub filesystem requires a database context");
+	}
+	auto &http_util = HTTPUtil::Get(*db);
+	FileOpenerInfo info = {url};
+	auto params = http_util.InitializeParameters(opener, &info);
+
+	// Always forward the client logger so that both the new structured logging path
+	// (CALL enable_logging('HTTP')) and the legacy path (SET enable_http_logging=true)
+	// produce entries in duckdb_logs().
+	//
+	// Background: InitializeParameters() gates logger assignment on enable_http_logging,
+	// which is only set by the legacy "SET enable_http_logging=true" pragma.  When the
+	// user calls "CALL enable_logging('HTTP')" instead, enable_http_logging stays false
+	// and InitializeParameters() leaves params->logger null, so no HTTP log entries are
+	// emitted.  By always assigning the logger here, we let ShouldLog() decide at
+	// call-time whether to emit — it returns true only when the 'HTTP' type is enabled at
+	// the appropriate level.
+	//
+	// Note: the opener is never null at this call site.  DuckDB's OpenerFileSystem
+	// wrapper (ClientFileSystem) injects a ClientContextFileOpener via GetOpener() before
+	// forwarding any FileSystem call, so all paths — direct reads, glob, etc. — arrive
+	// here with a valid opener.
+	//
+	// Suggested smoke test (after rebuilding):
+	//   CALL enable_logging('HTTP');
+	//   SELECT count(*) FROM glob('gh://duckdb/duckdb@main/data/csv/glob/**/*.csv');
+	//   SELECT count(*) FROM duckdb_logs() WHERE type = 'HTTP';
+	// Expected: one entry per API request (2 for the Trees strategy).
+	auto client_context = FileOpener::TryGetClientContext(opener);
+	if (client_context) {
+		params->logger = client_context->logger;
+	}
+
+	// Build request headers: start from DB-level defaults (which includes the
+	// DuckDB User-Agent from db.config.UserAgent()), then overlay the caller's
+	// extra headers (Accept, Authorization, etc.).  HTTPHeaders::Insert uses
+	// map::insert which does not overwrite, so caller headers added after the
+	// DB-level ones take precedence for any key not already present.
+	HTTPHeaders merged_headers(*db);
+	for (const auto &h : extra_headers) {
+		merged_headers.Insert(h.first, h.second);
+	}
+
+	// Route through HTTPUtil::Request → SendRequest → LogRequest so that HTTP
+	// log entries appear in duckdb_logs() when logging is enabled.
+	GetRequestInfo request(
+	    url, merged_headers, *params, [](const HTTPResponse &) -> bool { return true; }, std::move(content_handler));
+	return http_util.Request(request);
+}
+
+//===--------------------------------------------------------------------===//
+// GithubFileSystem helpers
+//===--------------------------------------------------------------------===//
+
+string GithubFileSystem::GetToken(optional_ptr<FileOpener> opener) {
+	// 1. Try a DuckDB secret (CREATE SECRET ... TYPE github ...)
+	if (opener) {
+		auto sm = FileOpener::TryGetSecretManager(opener);
+		auto tx = FileOpener::TryGetCatalogTransaction(opener);
+		if (sm && tx) {
+			auto match = sm->LookupSecret(*tx, "gh://", "github");
+			if (match.HasMatch()) {
+				auto &kv = static_cast<const KeyValueSecret &>(match.GetSecret());
+				auto val = kv.TryGetValue("token");
+				if (!val.IsNull()) {
+					return val.ToString();
+				}
+			}
+		}
+	}
+	// 2. Fall back to GITHUB_TOKEN environment variable
+	const char *env_token = std::getenv("GITHUB_TOKEN");
+	if (env_token && env_token[0] != '\0') {
+		return string(env_token);
+	}
+	return "";
+}
+
+string GithubFileSystem::CallAPI(const string &url, const string &token, optional_ptr<FileOpener> opener,
+                                 bool *not_found) {
+	HTTPHeaders headers;
+	headers.Insert("Accept", "application/vnd.github+json");
+	if (!token.empty()) {
+		headers.Insert("Authorization", "Bearer " + token);
+	}
+
+	string body;
+	auto response = MakeGetRequest(url, headers, opener, [&body](const_data_ptr_t data, idx_t len) -> bool {
+		body.append(reinterpret_cast<const char *>(data), len);
+		return true;
+	});
+
+	if (response->status == HTTPStatusCode::NotFound_404) {
+		if (not_found) {
+			*not_found = true;
+		}
+		return "";
+	}
+
+	// GitHub signals rate limits via 403 (primary) or 429 (secondary).
+	if (response->status == HTTPStatusCode::Forbidden_403 || response->status == HTTPStatusCode::TooManyRequests_429) {
+		// Try to extract GitHub's "message" field from the JSON body. Since DuckDB 2.0 the body of an error does not go
+		// through the content handler, it is on the response.
+		if (body.empty()) {
+			body = response->body;
+		}
+		string gh_message;
+		yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+		if (doc) {
+			yyjson_val *msg = yyjson_obj_get(yyjson_doc_get_root(doc), "message");
+			if (msg && yyjson_is_str(msg)) {
+				gh_message = yyjson_get_str(msg);
+			}
+			yyjson_doc_free(doc);
+		}
+
+		// Check reset time header.
+		string reset_hint;
+		string reset_val;
+		// GetHeaderValue raises an InternalException, which invalidates the database, when the header is not there
+		if (response->HasHeader("x-ratelimit-reset")) {
+			reset_val = response->GetHeaderValue("x-ratelimit-reset");
+		}
+		if (!reset_val.empty()) {
+			try {
+				time_t reset_ts = (time_t)std::stoll(reset_val);
+				char buf[64];
+				struct tm *tm_info = localtime(&reset_ts);
+				strftime(buf, sizeof(buf), "%H:%M:%S", tm_info);
+				reset_hint = string(" Rate limit resets at ") + buf + ".";
+			} catch (...) {
+			}
+		}
+
+		bool is_rate_limit = response->status == HTTPStatusCode::TooManyRequests_429 ||
+		                     (!gh_message.empty() && (gh_message.find("rate limit") != string::npos ||
+		                                              gh_message.find("secondary rate") != string::npos));
+
+		if (is_rate_limit) {
+			string token_hint =
+			    token.empty() ? " Set a GitHub token via CREATE SECRET (TYPE github, TOKEN '...') for a higher limit."
+			                  : "";
+			throw IOException("GitHub API rate limit exceeded.%s%s", token_hint, reset_hint);
+		}
+	}
+
+	if (!response->Success()) {
+		throw IOException("GitHub API request to %s failed: %s", url, response->GetError());
+	}
+	return body;
+}
+
+static string FetchFileContent(const string &owner, const string &repo, const string &ref, const string &path,
+                               const string &token, optional_ptr<FileOpener> opener) {
+	// Use the Contents API with the raw media type so that:
+	//   (a) the Authorization header is forwarded → private repos work, and
+	//   (b) raw bytes are returned directly without base64 encoding.
+	// This works for files of any size supported by GitHub (up to ~100 MB).
+	string api_url = ContentsURL(owner, repo, path, ref);
+	HTTPHeaders headers;
+	headers.Insert("Accept", "application/vnd.github.raw");
+	if (!token.empty()) {
+		headers.Insert("Authorization", "Bearer " + token);
+	}
+	string body;
+	auto response = MakeGetRequest(api_url, headers, opener, [&body](const_data_ptr_t data, idx_t len) -> bool {
+		body.append(reinterpret_cast<const char *>(data), len);
+		return true;
+	});
+	if (response->status == HTTPStatusCode::NotFound_404) {
+		throw IOException("File not found: gh://%s/%s@%s/%s", owner, repo, ref, path);
+	}
+	if (!response->Success()) {
+		throw IOException("Failed to fetch gh://%s/%s@%s/%s: %s", owner, repo, ref, path, response->GetError());
+	}
+	return body;
+}
+
+string GithubFileSystem::ResolveDefaultBranch(const string &owner, const string &repo, const string &token,
+                                              optional_ptr<FileOpener> opener) {
+	string api_url = "https://api.github.com/repos/" + owner + "/" + repo;
+	string body = CallAPI(api_url, token, opener);
+
+	// Parse JSON: {"default_branch": "main", ...}
+	yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		throw IOException("Failed to parse GitHub repo JSON for %s/%s", owner, repo);
+	}
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	yyjson_val *branch_val = yyjson_obj_get(root, "default_branch");
+	string branch;
+	if (branch_val && yyjson_is_str(branch_val)) {
+		branch = yyjson_get_str(branch_val);
+	}
+	yyjson_doc_free(doc);
+
+	if (branch.empty()) {
+		throw IOException("Could not determine default branch for %s/%s", owner, repo);
+	}
+	return branch;
+}
+
+void GithubFileSystem::EnsureLoaded(GithubFileHandle &handle, optional_ptr<FileOpener> opener) {
+	if (handle.loaded) {
+		return;
+	}
+	// opener must be non-null: EnsureLoaded should only be called from OpenFile
+	// where the opener is always available.
+	if (!opener) {
+		throw IOException("GithubFileSystem: cannot load '%s' without a file opener", handle.path);
+	}
+
+	auto &pu = handle.parsed_url;
+	string token = GetToken(opener);
+	string content = FetchFileContent(pu.owner, pu.repo, pu.ref, pu.path, token, opener);
+
+	handle.buffer.assign(content.begin(), content.end());
+	handle.file_size = handle.buffer.size();
+	handle.loaded = true;
+}
+
+//===--------------------------------------------------------------------===//
+// GithubFileSystem – core methods
+//===--------------------------------------------------------------------===//
+
+bool GithubFileSystem::CanHandleFile(const string &fpath) {
+	return StringUtil::StartsWith(fpath, "gh://");
+}
+
+unique_ptr<FileHandle> GithubFileSystem::OpenFile(const string &path, FileOpenFlags flags,
+                                                  optional_ptr<FileOpener> opener) {
+	if (flags.OpenForWriting()) {
+		throw IOException("GithubFileSystem is read-only: cannot open '%s' for writing", path);
+	}
+	auto handle = make_uniq<GithubFileHandle>(*this, path, flags);
+	handle->parsed_url = ParsedGHUrl::Parse(path);
+
+	// When no ref is given, use "HEAD" — the GitHub Contents API resolves it to the
+	// default branch automatically, so no extra API call is needed.
+	// The same pattern is repeated in FileExists, GithubGlobResult, and GithubTreesGlobResult.
+	//
+	// TODO: verify behaviour when a repository has a branch literally named "HEAD" (or "head").
+	// Passing ref=HEAD to the GitHub Contents API should always
+	// resolve to the symbolic HEAD (i.e. the default branch), but if GitHub instead prefers
+	// an exact branch match the wrong content would be returned silently.
+	// Set up a dedicated test repo that has a non-default branch called "HEAD", then run:
+	//   SELECT * FROM 'gh://org/repo/file.csv';          -- should read default branch
+	//   SELECT * FROM 'gh://org/repo@HEAD/file.csv';     -- ambiguous: branch or symbolic?
+	// If the results differ, we should call ResolveDefaultBranch() instead of hard-coding "HEAD".
+	if (handle->parsed_url.ref.empty()) {
+		handle->parsed_url.ref = "HEAD";
+	}
+
+	// Eagerly download content now while we have access to the opener.
+	// Read() has no opener parameter in the FileSystem interface, so we must
+	// fetch here rather than deferring to the first Read() call.
+	if (flags.ReturnNullIfNotExists()) {
+		try {
+			EnsureLoaded(*handle, opener);
+		} catch (IOException &) {
+			// File not found — caller requested null-on-missing rather than an error.
+			return nullptr;
+		}
+	} else {
+		EnsureLoaded(*handle, opener);
+	}
+
+	return std::move(handle);
+}
+
+void GithubFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
+	auto &gh = handle.Cast<GithubFileHandle>();
+
+	if (location >= gh.file_size) {
+		return;
+	}
+	idx_t available = gh.file_size - location;
+	idx_t to_read = MinValue<idx_t>(static_cast<idx_t>(nr_bytes), available);
+	memcpy(buffer, gh.buffer.data() + location, to_read);
+}
+
+int64_t GithubFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes) {
+	auto &gh = handle.Cast<GithubFileHandle>();
+
+	if (gh.file_offset >= gh.file_size) {
+		return 0;
+	}
+	idx_t available = gh.file_size - gh.file_offset;
+	idx_t to_read = MinValue<idx_t>(static_cast<idx_t>(nr_bytes), available);
+	memcpy(buffer, gh.buffer.data() + gh.file_offset, to_read);
+	gh.file_offset += to_read;
+	return static_cast<int64_t>(to_read);
+}
+
+int64_t GithubFileSystem::GetFileSize(FileHandle &handle) {
+	auto &gh = handle.Cast<GithubFileHandle>();
+	return static_cast<int64_t>(gh.file_size);
+}
+
+void GithubFileSystem::Seek(FileHandle &handle, idx_t location) {
+	handle.Cast<GithubFileHandle>().file_offset = location;
+}
+
+idx_t GithubFileSystem::SeekPosition(FileHandle &handle) {
+	return handle.Cast<GithubFileHandle>().file_offset;
+}
+
+bool GithubFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
+	if (!CanHandleFile(filename)) {
+		return false;
+	}
+	try {
+		auto pu = ParsedGHUrl::Parse(filename);
+		const string &effective_ref = pu.ref.empty() ? "HEAD" : pu.ref;
+		string token = GetToken(opener);
+		// Use the Contents API with raw media type so the auth token is forwarded
+		// (private repos) and all file sizes are handled correctly.  We only need
+		// the HTTP status code, so the content handler aborts after the first chunk —
+		// the status is set from response headers before any body arrives.
+		string api_url = ContentsURL(pu.owner, pu.repo, pu.path, effective_ref);
+		HTTPHeaders headers;
+		headers.Insert("Accept", "application/vnd.github.raw");
+		if (!token.empty()) {
+			headers.Insert("Authorization", "Bearer " + token);
+		}
+		auto response = MakeGetRequest(api_url, headers, opener, [](const_data_ptr_t, idx_t) -> bool { return false; });
+		return response && response->status == HTTPStatusCode::OK_200;
+	} catch (...) {
+		return false;
+	}
+}
+
+bool GithubFileSystem::ListFiles(const string &directory, const std::function<void(const string &, bool)> &callback,
+                                 FileOpener *opener) {
+	if (!CanHandleFile(directory)) {
+		return false;
+	}
+	try {
+		auto pu = ParsedGHUrl::Parse(directory);
+		optional_ptr<FileOpener> opt_opener(opener);
+		string token = GetToken(opt_opener);
+		if (pu.ref.empty()) {
+			pu.ref = "HEAD";
+		}
+
+		string api_url = ContentsURL(pu.owner, pu.repo, pu.path, pu.ref);
+		bool not_found = false;
+		string body = CallAPI(api_url, token, opt_opener, &not_found);
+		if (not_found || body.empty()) {
+			return false;
+		}
+
+		yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+		if (!doc) {
+			return false;
+		}
+		yyjson_val *arr = yyjson_doc_get_root(doc);
+		if (!yyjson_is_arr(arr)) {
+			yyjson_doc_free(doc);
+			return false;
+		}
+
+		yyjson_val *item;
+		size_t idx, max;
+		yyjson_arr_foreach(arr, idx, max, item) {
+			yyjson_val *type_val = yyjson_obj_get(item, "type");
+			yyjson_val *name_val = yyjson_obj_get(item, "name");
+			if (!type_val || !name_val) {
+				continue;
+			}
+			const char *type_str = yyjson_get_str(type_val);
+			const char *name_str = yyjson_get_str(name_val);
+			if (!type_str || !name_str) {
+				continue;
+			}
+			bool is_dir = (strcmp(type_str, "dir") == 0);
+			callback(name_str, is_dir);
+		}
+		yyjson_doc_free(doc);
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// GithubGlobResult – LazyMultiFileList using Contents API
+//===--------------------------------------------------------------------===//
+
+// Segment-by-segment glob match. When completed=false the key is treated as a
+// prefix: if all key segments are consumed before the pattern is exhausted the
+// function returns true, meaning the directory *could* still lead to a match.
+// Used to prune subdirectories that can never contribute a matching file.
+static bool SegmentMatch(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
+                         vector<string>::const_iterator pattern, vector<string>::const_iterator pattern_end,
+                         bool completed) {
+	if (key == key_end && !completed) {
+		return true;
+	}
+	while (key != key_end && pattern != pattern_end) {
+		if (*pattern == "**") {
+			if (std::next(pattern) == pattern_end) {
+				return true;
+			}
+			pattern++;
+			while (key != key_end) {
+				if (SegmentMatch(key, key_end, pattern, pattern_end, completed)) {
+					return true;
+				}
+				key++;
+			}
+			return !completed;
+		}
+		if (!::duckdb::Glob(key->data(), key->length(), pattern->data(), pattern->length())) {
+			return false;
+		}
+		key++;
+		pattern++;
+	}
+	if (pattern != pattern_end && !completed) {
+		return true;
+	}
+	return key == key_end && pattern == pattern_end;
+}
+
+// Each ExpandNextPath() call processes one directory from the queue using the
+// Contents API, expanding files that match the glob and enqueuing subdirs.
+struct GithubGlobResult : public LazyMultiFileList {
+public:
+	GithubGlobResult(GithubFileSystem &fs, const string &glob_pattern, optional_ptr<FileOpener> opener);
+
+protected:
+	bool ExpandNextPath() const override;
+
+private:
+	GithubFileSystem &fs;
+	optional_ptr<FileOpener> opener;
+
+	// Resolved at construction
+	ParsedGHUrl parsed_url;
+	string full_pattern; // canonical pattern with ref for glob matching
+	string token;
+	vector<string> pattern_splits; // parsed_url.path split by '/' for SegmentMatch
+
+	mutable vector<string> pending_dirs; // BFS queue of repo-relative dir paths
+};
+
+GithubGlobResult::GithubGlobResult(GithubFileSystem &fs_p, const string &glob_pattern,
+                                   optional_ptr<FileOpener> opener_p)
+    : LazyMultiFileList(FileOpener::TryGetClientContext(opener_p)), fs(fs_p), opener(opener_p) {
+	if (!FileSystem::HasGlob(glob_pattern)) {
+		if (fs.FileExists(glob_pattern, opener)) {
+			expanded_files.emplace_back(glob_pattern);
+		}
+		return; // all_files_expanded will be set when ExpandNextPath returns false
+	}
+
+	parsed_url = ParsedGHUrl::Parse(glob_pattern);
+	if (parsed_url.ref.empty()) {
+		parsed_url.ref = "HEAD";
+	}
+
+	full_pattern = "gh://" + parsed_url.owner + "/" + parsed_url.repo + "@" + parsed_url.ref + "/" + parsed_url.path;
+	token = GithubFileSystem::GetToken(opener);
+	pattern_splits = StringUtil::Split(parsed_url.path, "/");
+
+	// Seed the BFS queue with the base dir (path before first wildcard)
+	auto star_pos = parsed_url.path.find_first_of("*?[");
+	string base_dir;
+	if (star_pos != string::npos) {
+		auto last_slash = parsed_url.path.rfind('/', star_pos);
+		base_dir = (last_slash != string::npos) ? parsed_url.path.substr(0, last_slash) : "";
+	} else {
+		base_dir = parsed_url.path;
+	}
+	pending_dirs.push_back(base_dir);
+}
+
+bool GithubGlobResult::ExpandNextPath() const {
+	if (pending_dirs.empty()) {
+		return false;
+	}
+
+	string dir = pending_dirs.back();
+	pending_dirs.pop_back();
+
+	string api_url = ContentsURL(parsed_url.owner, parsed_url.repo, dir, parsed_url.ref);
+	bool not_found = false;
+	string body = fs.CallAPI(api_url, token, opener, &not_found);
+	if (not_found || body.empty()) {
+		return !pending_dirs.empty();
+	}
+
+	yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		return !pending_dirs.empty();
+	}
+	yyjson_val *arr = yyjson_doc_get_root(doc);
+	if (!yyjson_is_arr(arr)) {
+		yyjson_doc_free(doc);
+		return !pending_dirs.empty();
+	}
+
+	yyjson_val *item;
+	size_t idx, max;
+	yyjson_arr_foreach(arr, idx, max, item) {
+		yyjson_val *type_val = yyjson_obj_get(item, "type");
+		yyjson_val *path_val = yyjson_obj_get(item, "path");
+		if (!type_val || !path_val) {
+			continue;
+		}
+		const char *type_str = yyjson_get_str(type_val);
+		const char *entry_path = yyjson_get_str(path_val);
+		if (!type_str || !entry_path) {
+			continue;
+		}
+		if (strcmp(type_str, "dir") == 0) {
+			// Only recurse if the directory path can still lead to a match
+			auto key_splits = StringUtil::Split(entry_path, "/");
+			if (SegmentMatch(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end(),
+			                 false)) {
+				// TODO: reduce BFS request count by reusing child tree SHAs.
+				// Each Contents API response already includes the "sha" field for
+				// every directory entry — that sha is the git tree SHA for that
+				// subdirectory.  Instead of pushing the path onto pending_dirs and
+				// re-fetching via Contents API, we could push (path, sha) pairs and
+				// call GET /git/trees/{sha} (non-recursive) for each queued dir.
+				// The git/trees endpoint returns entries in a single flat list at the
+				// same cost as a Contents API call, but avoids GitHub's 1,000-item
+				// per-page limit on the Contents API and is structurally simpler.
+				// With this change the BFS for data/csv/glob/crawl/d/d00/d10/*/*/*/.csv
+				// would still issue one call per visited directory (16 calls) — the
+				// call count only drops if we also batch multiple siblings into a single
+				// recursive tree call (see GlobFilesExtended TODO below).
+				pending_dirs.push_back(entry_path);
+			}
+		} else if (strcmp(type_str, "file") == 0) {
+			string full_url =
+			    "gh://" + parsed_url.owner + "/" + parsed_url.repo + "@" + parsed_url.ref + "/" + entry_path;
+			if (::duckdb::Glob(full_url.c_str(), full_url.size(), full_pattern.c_str(), full_pattern.size())) {
+				expanded_files.emplace_back(full_url);
+			}
+		}
+	}
+	yyjson_doc_free(doc);
+	// Return true even when pending_dirs is now empty, so that GetFile() re-checks
+	// expanded_files.size() and sees any files added during this call.  The next
+	// invocation with an empty queue returns false immediately, correctly signalling
+	// completion.  (Returning false here causes GetFile to early-exit before
+	// re-evaluating the size condition, silently dropping the last batch of files.)
+	return true;
+}
+
+//===--------------------------------------------------------------------===//
+// GithubTreesGlobResult – LazyMultiFileList using Git Trees API
+//===--------------------------------------------------------------------===//
+
+// Used for patterns containing '**'. A single API call fetches the full
+// recursive tree; results are filtered client-side. No directory-level pruning
+// is possible once '**' is in the pattern, so the round-trip cost dominates.
+struct GithubTreesGlobResult : public LazyMultiFileList {
+public:
+	GithubTreesGlobResult(GithubFileSystem &fs, const string &glob_pattern, optional_ptr<FileOpener> opener);
+
+protected:
+	bool ExpandNextPath() const override;
+
+private:
+	GithubFileSystem &fs;
+	optional_ptr<FileOpener> opener;
+	mutable bool finished = false;
+
+	ParsedGHUrl parsed_url;
+	string token;
+	string path_prefix;            // base_dir + "/" (used to reconstruct full repo path from relative entry)
+	vector<string> pattern_splits; // parsed_url.path split by '/' for SegmentMatch
+};
+
+GithubTreesGlobResult::GithubTreesGlobResult(GithubFileSystem &fs_p, const string &glob_pattern,
+                                             optional_ptr<FileOpener> opener_p)
+    : LazyMultiFileList(FileOpener::TryGetClientContext(opener_p)), fs(fs_p), opener(opener_p) {
+	parsed_url = ParsedGHUrl::Parse(glob_pattern);
+	if (parsed_url.ref.empty()) {
+		parsed_url.ref = "HEAD";
+	}
+
+	token = GithubFileSystem::GetToken(opener);
+	pattern_splits = StringUtil::Split(parsed_url.path, "/");
+
+	// Derive the longest literal prefix before the first wildcard for navigation
+	auto star_pos = parsed_url.path.find_first_of("*?[");
+	string base_dir;
+	if (star_pos != string::npos) {
+		auto last_slash = parsed_url.path.rfind('/', star_pos);
+		base_dir = (last_slash != string::npos) ? parsed_url.path.substr(0, last_slash) : "";
+	} else {
+		base_dir = parsed_url.path;
+	}
+	path_prefix = base_dir.empty() ? "" : (base_dir + "/");
+}
+
+bool GithubTreesGlobResult::ExpandNextPath() const {
+	if (finished) {
+		return false;
+	}
+	finished = true;
+
+	// Resolve the tree SHA for base_dir, then fetch only that subtree
+	// recursively.  Fetching from the repo root would trigger GitHub's
+	// truncation limit on large repos and miss deeply nested files.
+	//
+	// When base_dir is non-empty we obtain its tree SHA in a single Contents
+	// API call to its parent directory — the parent listing includes a "sha"
+	// field for each child entry which is exactly the git tree SHA we need.
+	// This replaces the previous O(depth) level-by-level navigation loop and
+	// brings the total cost to 1 GET (root patterns) or 2 GETs (all others):
+	//   root pattern:     GET /git/trees/{ref}?recursive=1
+	//   non-root pattern: GET /contents/{parent}?ref={ref}  → sha
+	//                     GET /git/trees/{sha}?recursive=1
+	string tree_sha = parsed_url.ref; // used directly for root-level patterns
+	if (!path_prefix.empty()) {
+		// path_prefix = base_dir + "/"; recover base_dir
+		string base_dir = path_prefix.substr(0, path_prefix.size() - 1);
+
+		// Split into parent path and the final segment of base_dir.
+		auto last_slash = base_dir.rfind('/');
+		string parent_dir = (last_slash == string::npos) ? "" : base_dir.substr(0, last_slash);
+		string last_segment = (last_slash == string::npos) ? base_dir : base_dir.substr(last_slash + 1);
+
+		// Fetch the parent directory listing — one Contents API call regardless
+		// of how many segments base_dir has.
+		string api_url = ContentsURL(parsed_url.owner, parsed_url.repo, parent_dir, parsed_url.ref);
+		bool not_found = false;
+		string body = fs.CallAPI(api_url, token, opener, &not_found);
+		if (not_found || body.empty()) {
+			return false;
+		}
+
+		yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+		if (!doc) {
+			return false;
+		}
+		yyjson_val *arr = yyjson_doc_get_root(doc);
+		if (!yyjson_is_arr(arr)) {
+			yyjson_doc_free(doc);
+			return false;
+		}
+
+		tree_sha.clear(); // will be set if we find last_segment below
+		yyjson_val *item;
+		size_t idx, max;
+		yyjson_arr_foreach(arr, idx, max, item) {
+			yyjson_val *name_val = yyjson_obj_get(item, "name");
+			yyjson_val *sha_val = yyjson_obj_get(item, "sha");
+			if (!name_val || !sha_val) {
+				continue;
+			}
+			const char *name_str = yyjson_get_str(name_val);
+			const char *sha_str = yyjson_get_str(sha_val);
+			if (name_str && sha_str && last_segment == name_str) {
+				tree_sha = sha_str;
+				break;
+			}
+		}
+		yyjson_doc_free(doc);
+
+		if (tree_sha.empty()) {
+			return false; // base_dir does not exist
+		}
+	}
+
+	// One recursive fetch scoped to the base_dir subtree
+	string api_url = "https://api.github.com/repos/" + parsed_url.owner + "/" + parsed_url.repo + "/git/trees/" +
+	                 tree_sha + "?recursive=1";
+	bool not_found = false;
+	string body = fs.CallAPI(api_url, token, opener, &not_found);
+	if (not_found || body.empty()) {
+		return false;
+	}
+
+	yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		return false;
+	}
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	yyjson_val *tree_arr = yyjson_obj_get(root, "tree");
+	if (!tree_arr || !yyjson_is_arr(tree_arr)) {
+		yyjson_doc_free(doc);
+		return false;
+	}
+
+	yyjson_val *item;
+	size_t idx, max;
+	yyjson_arr_foreach(tree_arr, idx, max, item) {
+		yyjson_val *type_val = yyjson_obj_get(item, "type");
+		yyjson_val *path_val = yyjson_obj_get(item, "path");
+		if (!type_val || !path_val) {
+			continue;
+		}
+		const char *type_str = yyjson_get_str(type_val);
+		const char *entry_path = yyjson_get_str(path_val);
+		if (!type_str || !entry_path || strcmp(type_str, "blob") != 0) {
+			continue;
+		}
+		// entry_path is relative to base_dir; prepend path_prefix for the full repo path.
+		// Use SegmentMatch (not duckdb::Glob) so that '**' correctly matches zero path
+		// components — e.g. pattern 'd10/**/*.csv' must match 'd10/file.csv'.
+		string full_repo_path = path_prefix + entry_path;
+		auto path_segs = StringUtil::Split(full_repo_path, "/");
+		if (SegmentMatch(path_segs.begin(), path_segs.end(), pattern_splits.begin(), pattern_splits.end(), true)) {
+			expanded_files.emplace_back("gh://" + parsed_url.owner + "/" + parsed_url.repo + "@" + parsed_url.ref +
+			                            "/" + full_repo_path);
+		}
+	}
+	yyjson_doc_free(doc);
+	return false;
+}
+
+//===--------------------------------------------------------------------===//
+// GlobFilesExtended – dispatch to Trees or BFS strategy
+//===--------------------------------------------------------------------===//
+
+// TODO (future work): reduce BFS request count using the GitHub GraphQL API.
+//
+// The GitHub REST API has no batch endpoint — each /contents/{path} call fetches
+// exactly one directory.  The GraphQL API does not have this limitation: multiple
+// tree lookups can be aliased inside a single POST to api.github.com/graphql,
+// collapsing an entire BFS level into one round-trip.
+//
+// Example: after processing d10 and discovering children d20, d21, d22, instead
+// of three separate REST calls the BFS could issue one GraphQL request:
+//
+//   query {
+//     repository(owner: "duckdb", name: "duckdb") {
+//       d20: object(expression: "main:…/d10/d20") { …on Tree { entries { name type oid } } }
+//       d21: object(expression: "main:…/d10/d21") { …on Tree { entries { name type oid } } }
+//       d22: object(expression: "main:…/d10/d22") { …on Tree { entries { name type oid } } }
+//     }
+//   }
+//
+// This reduces BFS to one request per level instead of one request per directory.
+// For the d10/*/*/*/*.csv fixture the 16 REST calls would become ~4 GraphQL calls
+// (one per BFS depth level).
+//
+// Implementation considerations:
+//   - Requires POST to https://api.github.com/graphql with a JSON body.
+//   - The GraphQL endpoint always requires authentication (no unauthenticated access).
+//   - The query must be built dynamically, one alias per pending directory.
+//   - Response parsing changes from a JSON array to a map of aliased objects.
+//   - GraphQL and REST rate limits are tracked separately by GitHub.
+unique_ptr<MultiFileList> GithubFileSystem::GlobFilesExtended(const string &path, const FileGlobInput &input,
+                                                              optional_ptr<FileOpener> opener) {
+	// '**' means unlimited depth — no directory pruning is possible, so pay
+	// one API call for the full recursive tree and filter client-side.
+	// Single-level wildcards ('*', '?', '[') keep enough structure for the
+	// BFS + SegmentMatch pruning to skip irrelevant subtrees.
+	if (StringUtil::Contains(path, "**")) {
+		return make_uniq<GithubTreesGlobResult>(*this, path, opener);
+	}
+	return make_uniq<GithubGlobResult>(*this, path, opener);
+}
+
+} // namespace duckdb
