@@ -1,0 +1,603 @@
+diff --git a/src/github_filesystem.cpp b/src/github_filesystem.cpp
+index 052adfd..5785d8a 100644
+--- a/src/github_filesystem.cpp
++++ b/src/github_filesystem.cpp
+@@ -5,6 +5,7 @@
+ #include "duckdb/common/multi_file/multi_file_list.hpp"
+ #include "duckdb/common/string_util.hpp"
+ #include "duckdb/function/scalar/string_common.hpp"
++#include "duckdb/main/client_context.hpp"
+ #include "duckdb/main/secret/secret.hpp"
+ #include "duckdb/main/secret/secret_manager.hpp"
+ #include "yyjson.hpp"
+@@ -90,6 +91,12 @@ GithubFileHandle::GithubFileHandle(FileSystem &fs, const string &path, FileOpenF
+ // HTTP Helpers
+ //===--------------------------------------------------------------------===//
+ 
++//! The Contents API address of a file or folder. The root folder has no slash after "contents"
++static string ContentsURL(const string &owner, const string &repo, const string &path, const string &ref) {
++	return "https://api.github.com/repos/" + owner + "/" + repo + "/contents" + (path.empty() ? "" : "/" + path) +
++	       "?ref=" + ref;
++}
++
+ static unique_ptr<HTTPResponse> MakeGetRequest(const string &url, const HTTPHeaders &extra_headers,
+                                                optional_ptr<FileOpener> opener,
+                                                std::function<bool(const_data_ptr_t, idx_t)> content_handler) {
+@@ -196,7 +203,11 @@ string GithubFileSystem::CallAPI(const string &url, const string &token, optiona
+ 
+ 	// GitHub signals rate limits via 403 (primary) or 429 (secondary).
+ 	if (response->status == HTTPStatusCode::Forbidden_403 || response->status == HTTPStatusCode::TooManyRequests_429) {
+-		// Try to extract GitHub's "message" field from the JSON body.
++		// Try to extract GitHub's "message" field from the JSON body. Since DuckDB 2.0 the body of an error does not go
++		// through the content handler, it is on the response.
++		if (body.empty()) {
++			body = response->body;
++		}
+ 		string gh_message;
+ 		yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+ 		if (doc) {
+@@ -209,7 +220,11 @@ string GithubFileSystem::CallAPI(const string &url, const string &token, optiona
+ 
+ 		// Check reset time header.
+ 		string reset_hint;
+-		string reset_val = response->GetHeaderValue("x-ratelimit-reset");
++		string reset_val;
++		// GetHeaderValue raises an InternalException, which invalidates the database, when the header is not there
++		if (response->HasHeader("x-ratelimit-reset")) {
++			reset_val = response->GetHeaderValue("x-ratelimit-reset");
++		}
+ 		if (!reset_val.empty()) {
+ 			try {
+ 				time_t reset_ts = (time_t)std::stoll(reset_val);
+@@ -245,7 +260,7 @@ static string FetchFileContent(const string &owner, const string &repo, const st
+ 	//   (a) the Authorization header is forwarded → private repos work, and
+ 	//   (b) raw bytes are returned directly without base64 encoding.
+ 	// This works for files of any size supported by GitHub (up to ~100 MB).
+-	string api_url = "https://api.github.com/repos/" + owner + "/" + repo + "/contents/" + path + "?ref=" + ref;
++	string api_url = ContentsURL(owner, repo, path, ref);
+ 	HTTPHeaders headers;
+ 	headers.Insert("Accept", "application/vnd.github.raw");
+ 	if (!token.empty()) {
+@@ -406,8 +421,7 @@ bool GithubFileSystem::FileExists(const string &filename, optional_ptr<FileOpene
+ 		// (private repos) and all file sizes are handled correctly.  We only need
+ 		// the HTTP status code, so the content handler aborts after the first chunk —
+ 		// the status is set from response headers before any body arrives.
+-		string api_url = "https://api.github.com/repos/" + pu.owner + "/" + pu.repo + "/contents/" + pu.path +
+-		                 "?ref=" + effective_ref;
++		string api_url = ContentsURL(pu.owner, pu.repo, pu.path, effective_ref);
+ 		HTTPHeaders headers;
+ 		headers.Insert("Accept", "application/vnd.github.raw");
+ 		if (!token.empty()) {
+@@ -433,8 +447,7 @@ bool GithubFileSystem::ListFiles(const string &directory, const std::function<vo
+ 			pu.ref = "HEAD";
+ 		}
+ 
+-		string api_url =
+-		    "https://api.github.com/repos/" + pu.owner + "/" + pu.repo + "/contents/" + pu.path + "?ref=" + pu.ref;
++		string api_url = ContentsURL(pu.owner, pu.repo, pu.path, pu.ref);
+ 		bool not_found = false;
+ 		string body = CallAPI(api_url, token, opt_opener, &not_found);
+ 		if (not_found || body.empty()) {
+@@ -575,8 +588,7 @@ bool GithubGlobResult::ExpandNextPath() const {
+ 	string dir = pending_dirs.back();
+ 	pending_dirs.pop_back();
+ 
+-	string api_url = "https://api.github.com/repos/" + parsed_url.owner + "/" + parsed_url.repo + "/contents/" + dir +
+-	                 "?ref=" + parsed_url.ref;
++	string api_url = ContentsURL(parsed_url.owner, parsed_url.repo, dir, parsed_url.ref);
+ 	bool not_found = false;
+ 	string body = fs.CallAPI(api_url, token, opener, &not_found);
+ 	if (not_found || body.empty()) {
+@@ -721,8 +733,7 @@ bool GithubTreesGlobResult::ExpandNextPath() const {
+ 
+ 		// Fetch the parent directory listing — one Contents API call regardless
+ 		// of how many segments base_dir has.
+-		string api_url = "https://api.github.com/repos/" + parsed_url.owner + "/" + parsed_url.repo + "/contents/" +
+-		                 parent_dir + "?ref=" + parsed_url.ref;
++		string api_url = ContentsURL(parsed_url.owner, parsed_url.repo, parent_dir, parsed_url.ref);
+ 		bool not_found = false;
+ 		string body = fs.CallAPI(api_url, token, opener, &not_found);
+ 		if (not_found || body.empty()) {
+diff --git a/src/github_functions.cpp b/src/github_functions.cpp
+index 560921b..664b612 100644
+--- a/src/github_functions.cpp
++++ b/src/github_functions.cpp
+@@ -60,7 +60,7 @@ static Value ParseTimestampVal(yyjson_val *v) {
+ // Output schema (shared by both functions)
+ //===--------------------------------------------------------------------===//
+ 
+-static void SetRepoOutputSchema(vector<LogicalType> &return_types, vector<string> &names) {
++static void SetRepoOutputSchema(vector<LogicalType> &return_types, vector<Identifier> &names) {
+ 	names = {"name",
+ 	         "full_name",
+ 	         "description",
+@@ -199,7 +199,7 @@ static vector<string> ExpandRepoPattern(const string &pattern, const string &tok
+ //===--------------------------------------------------------------------===//
+ 
+ static void FetchAndParseRepo(const string &repo_str, const string &token, optional_ptr<FileOpener> opener,
+-                              DataChunk &output, idx_t row) {
++                              DataChunk &output) {
+ 	auto slash = repo_str.find('/');
+ 	if (slash == string::npos) {
+ 		throw InvalidInputException("gh_repo: expected '<org>/<repo>', got '%s'", repo_str);
+@@ -218,9 +218,9 @@ static void FetchAndParseRepo(const string &repo_str, const string &token, optio
+ 	}
+ 	yyjson_val *root = yyjson_doc_get_root(doc);
+ 
+-	output.SetValue(0, row, GetStrVal(root, "name"));
+-	output.SetValue(1, row, GetStrVal(root, "full_name"));
+-	output.SetValue(2, row, GetStrVal(root, "description"));
++	output.data[0].Append(GetStrVal(root, "name"));
++	output.data[1].Append(GetStrVal(root, "full_name"));
++	output.data[2].Append(GetStrVal(root, "description"));
+ 	{
+ 		yyjson_val *owner_obj = yyjson_obj_get(root, "owner");
+ 		Value owner_val(LogicalType::VARCHAR);
+@@ -230,15 +230,15 @@ static void FetchAndParseRepo(const string &repo_str, const string &token, optio
+ 				owner_val = Value(yyjson_get_str(login));
+ 			}
+ 		}
+-		output.SetValue(3, row, owner_val);
+-	}
+-	output.SetValue(4, row, GetBoolVal(root, "private"));
+-	output.SetValue(5, row, GetBoolVal(root, "fork"));
+-	output.SetValue(6, row, GetBoolVal(root, "archived"));
+-	output.SetValue(7, row, GetBoolVal(root, "disabled"));
+-	output.SetValue(8, row, GetStrVal(root, "visibility"));
+-	output.SetValue(9, row, GetStrVal(root, "default_branch"));
+-	output.SetValue(10, row, GetStrVal(root, "language"));
++		output.data[3].Append(owner_val);
++	}
++	output.data[4].Append(GetBoolVal(root, "private"));
++	output.data[5].Append(GetBoolVal(root, "fork"));
++	output.data[6].Append(GetBoolVal(root, "archived"));
++	output.data[7].Append(GetBoolVal(root, "disabled"));
++	output.data[8].Append(GetStrVal(root, "visibility"));
++	output.data[9].Append(GetStrVal(root, "default_branch"));
++	output.data[10].Append(GetStrVal(root, "language"));
+ 	{
+ 		yyjson_val *license_obj = yyjson_obj_get(root, "license");
+ 		Value license_val(LogicalType::VARCHAR);
+@@ -248,10 +248,10 @@ static void FetchAndParseRepo(const string &repo_str, const string &token, optio
+ 				license_val = Value(yyjson_get_str(spdx));
+ 			}
+ 		}
+-		output.SetValue(11, row, license_val);
++		output.data[11].Append(license_val);
+ 	}
+-	output.SetValue(12, row, GetStrVal(root, "homepage"));
+-	output.SetValue(13, row, GetStrVal(root, "html_url"));
++	output.data[12].Append(GetStrVal(root, "homepage"));
++	output.data[13].Append(GetStrVal(root, "html_url"));
+ 	{
+ 		vector<Value> topics;
+ 		yyjson_val *topics_arr = yyjson_obj_get(root, "topics");
+@@ -265,16 +265,16 @@ static void FetchAndParseRepo(const string &repo_str, const string &token, optio
+ 				}
+ 			}
+ 		}
+-		output.SetValue(14, row, Value::LIST(LogicalType::VARCHAR, topics));
++		output.data[14].Append(Value::LIST(LogicalType::VARCHAR, topics));
+ 	}
+-	output.SetValue(15, row, GetIntVal(root, "stargazers_count"));
+-	output.SetValue(16, row, GetIntVal(root, "watchers_count"));
+-	output.SetValue(17, row, GetIntVal(root, "forks_count"));
+-	output.SetValue(18, row, GetIntVal(root, "open_issues_count"));
+-	output.SetValue(19, row, GetIntVal(root, "size"));
+-	output.SetValue(20, row, ParseTimestampVal(yyjson_obj_get(root, "created_at")));
+-	output.SetValue(21, row, ParseTimestampVal(yyjson_obj_get(root, "updated_at")));
+-	output.SetValue(22, row, ParseTimestampVal(yyjson_obj_get(root, "pushed_at")));
++	output.data[15].Append(GetIntVal(root, "stargazers_count"));
++	output.data[16].Append(GetIntVal(root, "watchers_count"));
++	output.data[17].Append(GetIntVal(root, "forks_count"));
++	output.data[18].Append(GetIntVal(root, "open_issues_count"));
++	output.data[19].Append(GetIntVal(root, "size"));
++	output.data[20].Append(ParseTimestampVal(yyjson_obj_get(root, "created_at")));
++	output.data[21].Append(ParseTimestampVal(yyjson_obj_get(root, "updated_at")));
++	output.data[22].Append(ParseTimestampVal(yyjson_obj_get(root, "pushed_at")));
+ 
+ 	yyjson_doc_free(doc);
+ }
+@@ -306,7 +306,7 @@ struct GithubRepoScanState : public GlobalTableFunctionState {
+ };
+ 
+ static unique_ptr<FunctionData> GithubRepoBind(ClientContext &context, TableFunctionBindInput &input,
+-                                               vector<LogicalType> &return_types, vector<string> &names) {
++                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+ 	SetRepoOutputSchema(return_types, names);
+ 	ClientContextFileOpener opener(context);
+ 	auto bind_data = make_uniq<GithubRepoBindData>();
+@@ -331,16 +331,17 @@ static void GithubRepoScan(ClientContext &context, TableFunctionInput &data_p, D
+ 	}
+ 
+ 	if (state.current >= state.repos.size()) {
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+ 	ClientContextFileOpener opener(context);
+ 	idx_t out_row = 0;
+ 	while (state.current < state.repos.size() && out_row < STANDARD_VECTOR_SIZE) {
+-		FetchAndParseRepo(state.repos[state.current++], bind.token, &opener, output, out_row++);
++		FetchAndParseRepo(state.repos[state.current++], bind.token, &opener, output);
++		out_row++;
+ 	}
+-	output.SetCardinality(out_row);
++	output.CheckCardinality(out_row);
+ }
+ 
+ //===--------------------------------------------------------------------===//
+@@ -372,7 +373,7 @@ struct GithubReposGlobalState : public GlobalTableFunctionState {
+ };
+ 
+ static unique_ptr<FunctionData> GithubReposBind(ClientContext &context, TableFunctionBindInput &input,
+-                                                vector<LogicalType> &return_types, vector<string> &names) {
++                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
+ 	if (input.input_table_types.size() != 1 || input.input_table_types[0] != LogicalType::VARCHAR) {
+ 		throw InvalidInputException(
+ 		    "gh_repos expects a table with a single VARCHAR column ('<org>/<repo>' or '<org>/*')");
+@@ -410,9 +411,10 @@ static OperatorResultType GithubReposInOut(ExecutionContext &context, TableFunct
+ 	// Emit up to STANDARD_VECTOR_SIZE rows from the pending list
+ 	idx_t out_row = 0;
+ 	while (state.current < state.pending.size() && out_row < STANDARD_VECTOR_SIZE) {
+-		FetchAndParseRepo(state.pending[state.current++], bind.token, &opener, output, out_row++);
++		FetchAndParseRepo(state.pending[state.current++], bind.token, &opener, output);
++		out_row++;
+ 	}
+-	output.SetCardinality(out_row);
++	output.CheckCardinality(out_row);
+ 
+ 	if (state.current < state.pending.size()) {
+ 		return OperatorResultType::HAVE_MORE_OUTPUT; // still draining this chunk
+@@ -434,7 +436,7 @@ static OperatorResultType GithubReposInOut(ExecutionContext &context, TableFunct
+ // Default state is 'open'. Valid values: 'open', 'closed', 'all'.
+ //===--------------------------------------------------------------------===//
+ 
+-static void SetIssueOutputSchema(vector<LogicalType> &return_types, vector<string> &names) {
++static void SetIssueOutputSchema(vector<LogicalType> &return_types, vector<Identifier> &names) {
+ 	names = {"number",    "title",  "state",    "state_reason", "body",       "user",      "labels",  "assignees",
+ 	         "milestone", "locked", "comments", "created_at",   "updated_at", "closed_at", "html_url"};
+ 
+@@ -457,12 +459,12 @@ static void SetIssueOutputSchema(vector<LogicalType> &return_types, vector<strin
+ 	};
+ }
+ 
+-static void ParseIssueRow(yyjson_val *item, DataChunk &output, idx_t row) {
+-	output.SetValue(0, row, GetIntVal(item, "number"));
+-	output.SetValue(1, row, GetStrVal(item, "title"));
+-	output.SetValue(2, row, GetStrVal(item, "state"));
+-	output.SetValue(3, row, GetStrVal(item, "state_reason"));
+-	output.SetValue(4, row, GetStrVal(item, "body"));
++static void ParseIssueRow(yyjson_val *item, DataChunk &output) {
++	output.data[0].Append(GetIntVal(item, "number"));
++	output.data[1].Append(GetStrVal(item, "title"));
++	output.data[2].Append(GetStrVal(item, "state"));
++	output.data[3].Append(GetStrVal(item, "state_reason"));
++	output.data[4].Append(GetStrVal(item, "body"));
+ 
+ 	// user.login
+ 	{
+@@ -474,7 +476,7 @@ static void ParseIssueRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				user_val = Value(yyjson_get_str(login));
+ 			}
+ 		}
+-		output.SetValue(5, row, user_val);
++		output.data[5].Append(user_val);
+ 	}
+ 
+ 	// labels[].name
+@@ -491,7 +493,7 @@ static void ParseIssueRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				}
+ 			}
+ 		}
+-		output.SetValue(6, row, Value::LIST(LogicalType::VARCHAR, labels));
++		output.data[6].Append(Value::LIST(LogicalType::VARCHAR, labels));
+ 	}
+ 
+ 	// assignees[].login
+@@ -508,7 +510,7 @@ static void ParseIssueRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				}
+ 			}
+ 		}
+-		output.SetValue(7, row, Value::LIST(LogicalType::VARCHAR, assignees));
++		output.data[7].Append(Value::LIST(LogicalType::VARCHAR, assignees));
+ 	}
+ 
+ 	// milestone.title
+@@ -521,15 +523,15 @@ static void ParseIssueRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				ms_val = Value(yyjson_get_str(title));
+ 			}
+ 		}
+-		output.SetValue(8, row, ms_val);
++		output.data[8].Append(ms_val);
+ 	}
+ 
+-	output.SetValue(9, row, GetBoolVal(item, "locked"));
+-	output.SetValue(10, row, GetIntVal(item, "comments"));
+-	output.SetValue(11, row, ParseTimestampVal(yyjson_obj_get(item, "created_at")));
+-	output.SetValue(12, row, ParseTimestampVal(yyjson_obj_get(item, "updated_at")));
+-	output.SetValue(13, row, ParseTimestampVal(yyjson_obj_get(item, "closed_at")));
+-	output.SetValue(14, row, GetStrVal(item, "html_url"));
++	output.data[9].Append(GetBoolVal(item, "locked"));
++	output.data[10].Append(GetIntVal(item, "comments"));
++	output.data[11].Append(ParseTimestampVal(yyjson_obj_get(item, "created_at")));
++	output.data[12].Append(ParseTimestampVal(yyjson_obj_get(item, "updated_at")));
++	output.data[13].Append(ParseTimestampVal(yyjson_obj_get(item, "closed_at")));
++	output.data[14].Append(GetStrVal(item, "html_url"));
+ }
+ 
+ struct GithubIssuesBindData : public TableFunctionData {
+@@ -545,7 +547,7 @@ struct GithubIssuesScanState : public GlobalTableFunctionState {
+ };
+ 
+ static unique_ptr<FunctionData> GithubIssuesBind(ClientContext &context, TableFunctionBindInput &input,
+-                                                 vector<LogicalType> &return_types, vector<string> &names) {
++                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
+ 	SetIssueOutputSchema(return_types, names);
+ 
+ 	auto repo_str = input.inputs[0].ToString();
+@@ -580,12 +582,12 @@ static unique_ptr<GlobalTableFunctionState> GithubIssuesInit(ClientContext &, Ta
+ 	return make_uniq<GithubIssuesScanState>();
+ }
+ 
+-static void GithubIssuesScan(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
++static void GithubIssuesScanPage(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+ 	auto &bind = data_p.bind_data->Cast<GithubIssuesBindData>();
+ 	auto &state = data_p.global_state->Cast<GithubIssuesScanState>();
+ 
+ 	if (state.done) {
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+@@ -614,21 +616,21 @@ static void GithubIssuesScan(ClientContext &context, TableFunctionInput &data_p,
+ 	}
+ 	if (body.empty()) {
+ 		state.done = true;
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+ 	yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+ 	if (!doc) {
+ 		state.done = true;
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 	yyjson_val *arr = yyjson_doc_get_root(doc);
+ 	if (!yyjson_is_arr(arr)) {
+ 		yyjson_doc_free(doc);
+ 		state.done = true;
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+@@ -642,9 +644,10 @@ static void GithubIssuesScan(ClientContext &context, TableFunctionInput &data_p,
+ 		if (pr && !yyjson_is_null(pr)) {
+ 			continue;
+ 		}
+-		ParseIssueRow(item, output, out_row++);
++		ParseIssueRow(item, output);
++		out_row++;
+ 	}
+-	output.SetCardinality(out_row);
++	output.CheckCardinality(out_row);
+ 	yyjson_doc_free(doc);
+ 
+ 	if (api_count < 100) {
+@@ -654,6 +657,15 @@ static void GithubIssuesScan(ClientContext &context, TableFunctionInput &data_p,
+ 	}
+ }
+ 
++static void GithubIssuesScan(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
++	auto &state = data_p.global_state->Cast<GithubIssuesScanState>();
++	// A page can hold nothing but pull requests. Returning its zero rows would end the scan, so move on to the next
++	// one.
++	do {
++		GithubIssuesScanPage(context, data_p, output);
++	} while (output.size() == 0 && !state.done);
++}
++
+ //===--------------------------------------------------------------------===//
+ // gh_prs('<org>/<repo>') — paginated pull request listing
+ //
+@@ -666,10 +678,10 @@ static void GithubIssuesScan(ClientContext &context, TableFunctionInput &data_p,
+ // Default state is 'open'. Valid values: 'open', 'closed', 'all'.
+ //===--------------------------------------------------------------------===//
+ 
+-static void SetPullOutputSchema(vector<LogicalType> &return_types, vector<string> &names) {
+-	names = {"number",   "title",     "state",    "draft",    "body",      "user",          "author_association",
+-	         "labels",   "assignees", "reviewers", "milestone", "head_ref", "head_sha",     "head_repo",
+-	         "base_ref", "base_sha",  "locked",   "created_at", "updated_at", "closed_at", "merged_at",
++static void SetPullOutputSchema(vector<LogicalType> &return_types, vector<Identifier> &names) {
++	names = {"number",   "title",     "state",     "draft",      "body",       "user",      "author_association",
++	         "labels",   "assignees", "reviewers", "milestone",  "head_ref",   "head_sha",  "head_repo",
++	         "base_ref", "base_sha",  "locked",    "created_at", "updated_at", "closed_at", "merged_at",
+ 	         "html_url"};
+ 
+ 	return_types = {
+@@ -707,12 +719,12 @@ static Value GetNestedStr(yyjson_val *root, const char *outer, const char *inner
+ 	return GetStrVal(obj, inner);
+ }
+ 
+-static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+-	output.SetValue(0, row, GetIntVal(item, "number"));
+-	output.SetValue(1, row, GetStrVal(item, "title"));
+-	output.SetValue(2, row, GetStrVal(item, "state"));
+-	output.SetValue(3, row, GetBoolVal(item, "draft"));
+-	output.SetValue(4, row, GetStrVal(item, "body"));
++static void ParsePullRow(yyjson_val *item, DataChunk &output) {
++	output.data[0].Append(GetIntVal(item, "number"));
++	output.data[1].Append(GetStrVal(item, "title"));
++	output.data[2].Append(GetStrVal(item, "state"));
++	output.data[3].Append(GetBoolVal(item, "draft"));
++	output.data[4].Append(GetStrVal(item, "body"));
+ 
+ 	// user.login
+ 	{
+@@ -724,10 +736,10 @@ static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				user_val = Value(yyjson_get_str(login));
+ 			}
+ 		}
+-		output.SetValue(5, row, user_val);
++		output.data[5].Append(user_val);
+ 	}
+ 
+-	output.SetValue(6, row, GetStrVal(item, "author_association"));
++	output.data[6].Append(GetStrVal(item, "author_association"));
+ 
+ 	// labels[].name
+ 	{
+@@ -743,7 +755,7 @@ static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				}
+ 			}
+ 		}
+-		output.SetValue(7, row, Value::LIST(LogicalType::VARCHAR, labels));
++		output.data[7].Append(Value::LIST(LogicalType::VARCHAR, labels));
+ 	}
+ 
+ 	// assignees[].login
+@@ -760,7 +772,7 @@ static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				}
+ 			}
+ 		}
+-		output.SetValue(8, row, Value::LIST(LogicalType::VARCHAR, assignees));
++		output.data[8].Append(Value::LIST(LogicalType::VARCHAR, assignees));
+ 	}
+ 
+ 	// requested_reviewers[].login
+@@ -777,7 +789,7 @@ static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				}
+ 			}
+ 		}
+-		output.SetValue(9, row, Value::LIST(LogicalType::VARCHAR, reviewers));
++		output.data[9].Append(Value::LIST(LogicalType::VARCHAR, reviewers));
+ 	}
+ 
+ 	// milestone.title
+@@ -790,12 +802,12 @@ static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				ms_val = Value(yyjson_get_str(title));
+ 			}
+ 		}
+-		output.SetValue(10, row, ms_val);
++		output.data[10].Append(ms_val);
+ 	}
+ 
+ 	// head.ref / head.sha / head.repo.full_name
+-	output.SetValue(11, row, GetNestedStr(item, "head", "ref"));
+-	output.SetValue(12, row, GetNestedStr(item, "head", "sha"));
++	output.data[11].Append(GetNestedStr(item, "head", "ref"));
++	output.data[12].Append(GetNestedStr(item, "head", "sha"));
+ 	{
+ 		yyjson_val *head = yyjson_obj_get(item, "head");
+ 		Value head_repo(LogicalType::VARCHAR);
+@@ -808,19 +820,19 @@ static void ParsePullRow(yyjson_val *item, DataChunk &output, idx_t row) {
+ 				}
+ 			}
+ 		}
+-		output.SetValue(13, row, head_repo);
++		output.data[13].Append(head_repo);
+ 	}
+ 
+ 	// base.ref / base.sha
+-	output.SetValue(14, row, GetNestedStr(item, "base", "ref"));
+-	output.SetValue(15, row, GetNestedStr(item, "base", "sha"));
+-
+-	output.SetValue(16, row, GetBoolVal(item, "locked"));
+-	output.SetValue(17, row, ParseTimestampVal(yyjson_obj_get(item, "created_at")));
+-	output.SetValue(18, row, ParseTimestampVal(yyjson_obj_get(item, "updated_at")));
+-	output.SetValue(19, row, ParseTimestampVal(yyjson_obj_get(item, "closed_at")));
+-	output.SetValue(20, row, ParseTimestampVal(yyjson_obj_get(item, "merged_at")));
+-	output.SetValue(21, row, GetStrVal(item, "html_url"));
++	output.data[14].Append(GetNestedStr(item, "base", "ref"));
++	output.data[15].Append(GetNestedStr(item, "base", "sha"));
++
++	output.data[16].Append(GetBoolVal(item, "locked"));
++	output.data[17].Append(ParseTimestampVal(yyjson_obj_get(item, "created_at")));
++	output.data[18].Append(ParseTimestampVal(yyjson_obj_get(item, "updated_at")));
++	output.data[19].Append(ParseTimestampVal(yyjson_obj_get(item, "closed_at")));
++	output.data[20].Append(ParseTimestampVal(yyjson_obj_get(item, "merged_at")));
++	output.data[21].Append(GetStrVal(item, "html_url"));
+ }
+ 
+ struct GithubPullsBindData : public TableFunctionData {
+@@ -836,7 +848,7 @@ struct GithubPullsScanState : public GlobalTableFunctionState {
+ };
+ 
+ static unique_ptr<FunctionData> GithubPullsBind(ClientContext &context, TableFunctionBindInput &input,
+-                                                vector<LogicalType> &return_types, vector<string> &names) {
++                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
+ 	SetPullOutputSchema(return_types, names);
+ 
+ 	auto repo_str = input.inputs[0].ToString();
+@@ -875,7 +887,7 @@ static void GithubPullsScan(ClientContext &context, TableFunctionInput &data_p,
+ 	auto &state = data_p.global_state->Cast<GithubPullsScanState>();
+ 
+ 	if (state.done) {
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+@@ -901,21 +913,21 @@ static void GithubPullsScan(ClientContext &context, TableFunctionInput &data_p,
+ 	}
+ 	if (body.empty()) {
+ 		state.done = true;
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+ 	yyjson_doc *doc = yyjson_read(body.c_str(), body.size(), YYJSON_READ_NOFLAG);
+ 	if (!doc) {
+ 		state.done = true;
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 	yyjson_val *arr = yyjson_doc_get_root(doc);
+ 	if (!yyjson_is_arr(arr)) {
+ 		yyjson_doc_free(doc);
+ 		state.done = true;
+-		output.SetCardinality(0);
++		output.SetChildCardinality(0);
+ 		return;
+ 	}
+ 
+@@ -924,9 +936,10 @@ static void GithubPullsScan(ClientContext &context, TableFunctionInput &data_p,
+ 	yyjson_val *item;
+ 	size_t idx, max;
+ 	yyjson_arr_foreach(arr, idx, max, item) {
+-		ParsePullRow(item, output, out_row++);
++		ParsePullRow(item, output);
++		out_row++;
+ 	}
+-	output.SetCardinality(out_row);
++	output.CheckCardinality(out_row);
+ 	yyjson_doc_free(doc);
+ 
+ 	if (api_count < 100) {
+@@ -956,14 +969,16 @@ TableFunction GithubReposFunction() {
+ TableFunction GithubIssuesFunction() {
+ 	TableFunction fn("gh_issues", {LogicalType::VARCHAR}, GithubIssuesScan, GithubIssuesBind);
+ 	fn.init_global = GithubIssuesInit;
+-	fn.named_parameters["state"] = LogicalType::VARCHAR;
++	fn.GetSignature().WithTypedKwargs("options",
++	                                  [](TypedKwargs &options) { options.Add("state", LogicalType::VARCHAR); });
+ 	return fn;
+ }
+ 
+ TableFunction GithubPullsFunction() {
+ 	TableFunction fn("gh_prs", {LogicalType::VARCHAR}, GithubPullsScan, GithubPullsBind);
+ 	fn.init_global = GithubPullsInit;
+-	fn.named_parameters["state"] = LogicalType::VARCHAR;
++	fn.GetSignature().WithTypedKwargs("options",
++	                                  [](TypedKwargs &options) { options.Add("state", LogicalType::VARCHAR); });
+ 	return fn;
+ }
+ 
