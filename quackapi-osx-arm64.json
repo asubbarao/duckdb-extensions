@@ -5,7 +5,7 @@
     "platform": "osx_arm64",
     "source_repository": "https://github.com/asubbarao/quackapi",
     "source_commit": "c0260c284fdd83c057c051e1490e82c0d0bcba19",
-    "artifact_sha256": "9264978ae68b1a224a08aa3c01df70d2450cbdac9e69a2f61977e2fb911b69c4",
-    "gzip_sha256": "d4260fa81031d21e7bfe41b94f288e2e45773373e65691e73d528a1026f7bccf"
+    "artifact_sha256": "5b6e74ab2f3771883d43b1f74d8f34c8ea6daf5cf276098674fb08f41b9fbff9",
+    "gzip_sha256": "3f7bd41f42499d24990a602f611033fc7ada0b347b0a4d2061ea5936ee5ca39d"
   }
 ]
