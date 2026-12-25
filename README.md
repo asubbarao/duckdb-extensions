@@ -12,7 +12,7 @@ CREATE EXTENSION REPOSITORY duckstack_local
 WITH PREFIX 'https://raw.githubusercontent.com/asubbarao/duckdb-extensions/main'
 USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3UR+OPpyQbo9FXUgrwFj3ALw2x+fYU0qTFCssKHOZLK2Tw+QwWcGeFEbDYEuLqK7fS+3pKluGLK+bhVjDRkapd+uTCNrZXyiZ34eXBC9qLwxTwrx3aZFWFXNt7rhrR748SUUNszMu0qwrepIF5CF7JQrZMk/yCimYAWQ/AIDWV6MIGYKIK4QGnteMBD3T7aHuWJgW6z+sK85KO+uGC9wX9Rcjym/S9K2nAMBNCufA5vDayB4w22ifyMTvTivdTCLlSD78ydg5BPjSL7SCWWtVCuO9GYYdad6IXwRWG0R8CutL2a95P9uYc41Dw2ybA5nI50F27Cu7methocQIkMxFQIDAQAB';
 INSTALL hostfs FROM duckstack_local;
-LOAD hostfs;
+LOAD hostfs FROM duckstack_local;
 ```
 
 | extension | source | license |
