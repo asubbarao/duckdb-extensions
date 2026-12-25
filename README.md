@@ -26,8 +26,8 @@ LOAD hostfs FROM duckstack_local;
 
 Platforms: `osx_arm64` (built on the Mac) and `linux_amd64` (built by each source repository's extension-ci-tools workflow, then
 signed here), so duckstack's boot check runs on Linux. quackapi also has `osx_amd64` and `linux_arm64`. sitting_duck is built
-for `osx_arm64` and `linux_amd64` from the same source revision and DuckDB v2.0.0. parser_tools, gh and jev have only
-`linux_amd64` so far: their `osx_arm64` builds have to be made on a Mac.
+for `osx_arm64` and `linux_amd64` from the same source revision and DuckDB v2.0.0. parser_tools, gh and jev have
+`osx_arm64` and `linux_amd64`, both from the commits in the table; on `osx_arm64`, gh and jev contain OpenSSL 3.6.3.
 
 To build `gh`, clone DuckDB v2.0.0 into `source/gh/duckdb` and
 [extension-ci-tools](https://github.com/duckdb/extension-ci-tools) into `source/gh/extension-ci-tools`, then run `make` there.
